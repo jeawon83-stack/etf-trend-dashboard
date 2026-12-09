@@ -596,15 +596,20 @@ def call_gemini(prompt: str, use_search: bool = False) -> str:
             }
             if use_search:
                 payload["tools"] = [{"google_search": {}}]
+            # API 키는 URL 쿼리(?key=)가 아니라 헤더로 전달 — requests 예외 메시지에 URL이 그대로
+            # 찍혀서 화면에 키가 노출되는 것을 막기 위함
             resp = requests.post(
-                f"{url}?key={api_key}",
-                headers={"Content-Type": "application/json"},
+                url,
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 json=payload,
                 timeout=30,
             )
             if resp.status_code == 404:
                 last_error = f"{model}: 404 (모델 없음)"
                 continue   # 다음 모델로 재시도
+            if resp.status_code == 402:
+                # 선불 크레딧 소진 등 계정 단위 문제라 다른 모델로 바꿔도 똑같이 실패함
+                return "⚠️ Gemini API 선불 크레딧이 소진되어 AI 응답을 만들 수 없어요. Google AI Studio(ai.studio/projects)에서 결제·충전 상태를 확인해주세요."
             resp.raise_for_status()
             result = resp.json()
 
@@ -621,7 +626,8 @@ def call_gemini(prompt: str, use_search: bool = False) -> str:
 
             return text
         except Exception as e:
-            last_error = f"{model}: {e}"
+            # 예외 메시지에 키가 섞여 들어가도 화면에는 가려서 표시
+            last_error = f"{model}: {str(e).replace(api_key, '***')}"
             continue
 
     return f"⚠️ AI 응답 생성 중 오류가 발생했어요: {last_error}"
