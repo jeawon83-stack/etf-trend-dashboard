@@ -1,4 +1,4 @@
-# 매일 새벽(한국시간) KRX ETF 데이터를 자동으로 수집해서
+# 매일 아침(한국시간 08~10시경) KRX ETF 데이터를 자동으로 수집해서
 # etf_data.db 를 갱신하고, 변경사항을 저장소에 자동 커밋/푸시합니다.
 #
 # ★ 이 파일이 동작하려면 GitHub 저장소 Settings > Secrets and variables
@@ -12,12 +12,21 @@ name: Update ETF Data
 
 on:
   schedule:
-    # cron은 UTC 기준. 20:00 UTC = 익일 05:00 KST (전날 데이터가 확정 발표된 뒤)
-    # KST 기준 월~금 새벽에 돌리려면, 그 전날 UTC 요일(일~목=0~4)에 예약해야 함
-    # ※ GitHub Actions의 scheduled 트리거는 부하 시 몇 시간씩 지연될 수 있어
-    #   실제 실행 시각이 05:00보다 늦어질 수 있음 (정확한 시각 보장 X)
-    - cron: '0 20 * * 0-4'
+    # cron은 UTC 기준. GitHub scheduled 트리거는 부하 시 몇 시간씩 지연되거나 누락되며,
+    # 특히 정시(분=00)에 몰려서 더 심함 → 정시를 피한 분(13, 43)으로 잡고 백업 예약을 하나 더 둠.
+    # (2026-11~12 실제 이력: 05:00 KST 예약이 4~20시간 늦게 돌거나 하루분이 누락됨)
+    # KRX가 전날 데이터를 올리는 시점이 08시 전후라서, 05시에 돌려봐야 전날 데이터가 없을 수 있음
+    #
+    # 1차: 23:13 UTC(일~목) = 월~금 08:13 KST
+    - cron: '13 23 * * 0-4'
+    # 백업: 00:43 UTC(월~금) = 월~금 09:43 KST (1차가 늦거나 누락돼도 보완. 이미 갱신됐으면 변경이 없어 커밋 안 함)
+    - cron: '43 0 * * 1-5'
   workflow_dispatch: {}   # Actions 탭에서 수동으로도 실행 가능하게 남겨둠
+
+# 1차/백업/수동 실행이 겹쳐도 DB 커밋 푸시가 서로 충돌하지 않게 한 번에 하나씩만 실행
+concurrency:
+  group: update-etf-data
+  cancel-in-progress: false
 
 permissions:
   contents: write   # DB 파일을 커밋/푸시하기 위해 필요
