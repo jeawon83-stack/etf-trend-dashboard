@@ -69,48 +69,82 @@ def get_gsheet():
         st.warning(f"Google Sheets 연결 실패: {e}\n로컬 파일로 대체 실행합니다.")
         return None
 
+def _valid_buy_price(value):
+    """매수가가 0보다 큰 유한한 숫자면 float로, 아니면 None 반환 (빈 칸·문자·0·음수 방어)"""
+    try:
+        v = float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 and v == v and v != float("inf") else None
+
 def load_holdings() -> dict:
-    """Google Sheets에서 보유종목 불러오기. 실패 시 로컬 파일로 폴백."""
+    """Google Sheets에서 보유종목 불러오기. 실패 시 로컬 파일로 폴백.
+    시트를 제대로 못 읽었거나 일부 행을 건너뛴 경우에는 'holdings_sheet_unsafe' 플래그를 세워서,
+    불완전한 목록으로 시트를 덮어써 기존 보유종목이 사라지는 일을 save_holdings가 막게 한다."""
+    st.session_state["holdings_sheet_unsafe"] = False
     sheet = get_gsheet()
     if sheet:
         try:
             rows = sheet.get_all_records()   # [{"종목코드":..,"종목명":..,"매수가":..,"매수일":..}, ...]
-            return {
-                str(r["종목코드"]): {
-                    "name":      str(r["종목명"]),
-                    "buy_price": float(r["매수가"]),
+            result, skipped = {}, []
+            for r in rows:
+                code = str(r.get("종목코드", "")).strip()
+                if not code:
+                    continue
+                price = _valid_buy_price(r.get("매수가"))
+                if price is None:
+                    skipped.append(code)   # 매수가가 비었거나 숫자가 아닌 행: 건너뛰고 아래에서 알림
+                    continue
+                result[code] = {
+                    "name":      str(r.get("종목명", "")) or code,
+                    "buy_price": price,
                     "buy_date":  str(r["매수일"]) if r.get("매수일") else None
                 }
-                for r in rows if r.get("종목코드")
-            }
+            if skipped:
+                st.session_state["holdings_sheet_unsafe"] = True
+                st.warning(
+                    f"시트의 일부 행({', '.join(skipped)})은 매수가가 비었거나 숫자가 아니어서 불러오지 못했어요. "
+                    "시트를 고치기 전까지는 보유종목 저장을 막아 기존 데이터를 보호합니다."
+                )
+            return result
         except Exception as e:
-            st.warning(f"시트 읽기 오류: {e}")
+            st.session_state["holdings_sheet_unsafe"] = True
+            st.warning(f"시트 읽기 오류: {e}\n시트 보호를 위해 이 상태에서는 시트 저장을 막습니다.")
     # 폴백: 로컬 파일
     if os.path.exists("etf_holdings.json"):
         try:
             with open("etf_holdings.json", "r", encoding="utf-8") as f:
-                return json.load(f)
-        except:
+                data = json.load(f)
+            return {c: h for c, h in data.items()
+                    if isinstance(h, dict) and _valid_buy_price(h.get("buy_price")) is not None}
+        except Exception:
             pass
     return {}
 
 def save_holdings(holdings: dict):
-    """Google Sheets에 보유종목 저장. 실패 시 로컬 파일로 폴백."""
+    """Google Sheets에 보유종목 저장. 실패 시 로컬 파일로 폴백.
+    시트는 먼저 새 내용을 위에서부터 덮어쓰고, 남는 아랫부분만 지우는 순서로 갱신한다
+    (예전처럼 전체를 먼저 지우면, 쓰기 단계에서 실패했을 때 시트가 텅 비어버림)."""
     sheet = get_gsheet()
     if sheet:
+        if st.session_state.get("holdings_sheet_unsafe"):
+            return False   # 호출한 쪽에서 안내 (st.rerun이 메시지를 지워버리지 않게 반환값으로 알림)
         try:
-            # 시트 전체를 덮어쓰기 (헤더 + 데이터)
             rows = [["종목코드", "종목명", "매수가", "매수일"]]
             for code, h in holdings.items():
-                rows.append([code, h["name"], h["buy_price"], h.get("buy_date", "")])
-            sheet.clear()
+                rows.append([code, h["name"], h["buy_price"], h.get("buy_date") or ""])
             sheet.update(rows, "A1")
-            return
+            sheet.batch_clear([f"A{len(rows) + 1}:D"])   # 이전보다 줄어든 만큼 남은 행 정리
+            return True
         except Exception as e:
             st.warning(f"시트 저장 오류: {e}")
     # 폴백: 로컬 파일
     with open("etf_holdings.json", "w", encoding="utf-8") as f:
         json.dump(holdings, f, ensure_ascii=False, indent=2)
+    return True
+
+SAVE_BLOCKED_MSG = ("시트를 정상적으로 읽지 못한 상태라 시트에는 저장하지 않았어요 (기존 보유종목 보호). "
+                    "시트의 매수가 칸 등을 확인한 뒤 페이지를 새로고침(F5)해 주세요. 지금 변경은 이 화면에만 임시로 반영됩니다.")
 
 # ── 내장 ETF 목록 (추세추종 스캔 대상) ────────────────────────────
 COMMON_ETFS = {
@@ -164,6 +198,7 @@ INVERSE_KEYWORDS  = ["인버스"]  # "선물인버스" 등도 이 substring으�
 BOND_KEYWORDS     = [
     "채권", "국채", "국고채", "국공채", "CD", "KOFR", "머니마켓", "MMF", "통안채", "회사채",
     "금융채", "은행채", "특수채", "여전채", "단기채", "전단채", "단기자금",
+    "물가채", "SOFR", "하이일드",   # 2026-12 검증에서 필터를 빠져나간 채권성 상품 추가
 ]
 
 def is_excluded(name: str, include_inverse: bool = False, include_bond: bool = False) -> bool:
@@ -451,10 +486,11 @@ def calc_signals(df: pd.DataFrame) -> dict:
 # 기존 방식(B)이 위험 대비 성과가 더 좋게 나와 원래 방식으로 되돌림.
 def calc_exit_status(data: dict, buy_price: float, cur_price: float) -> dict:
     """보유종목의 청산 신호 계산 (5/20 데드크로스 또는 매수가 대비 -5% 손절)."""
-    profit_pct = (cur_price - buy_price) / buy_price * 100
+    # 매수가가 0 이하인 잘못된 데이터가 들어와도 0으로 나누지 않도록 방어 (이 경우 손절은 판단하지 않음)
+    profit_pct = (cur_price - buy_price) / buy_price * 100 if buy_price and buy_price > 0 else 0.0
     return {
         "청산신호":   data["매도신호"] or profit_pct <= -5.0,
-        "고정손절가": buy_price * 0.95,
+        "고정손절가": (buy_price or 0) * 0.95,
     }
 
 # ── UI 헬퍼: 배지(badge) & 반응형 지표 카드 ─────────────────────────
@@ -1064,13 +1100,18 @@ with top_right:
                         "buy_price": buy_price_input,
                         "buy_date": datetime.now().strftime("%Y-%m-%d")
                     }
-                    save_holdings(st.session_state.holdings)
-                    st.success(f"[{chosen_name}] {buy_price_input:,.0f}원으로 추가됨!")
-                    st.rerun(scope="fragment")  # 이 섹션만 새로고침 (좌측 추천 목록은 그대로 유지)
+                    if save_holdings(st.session_state.holdings) is False:
+                        st.warning(SAVE_BLOCKED_MSG)
+                    else:
+                        st.success(f"[{chosen_name}] {buy_price_input:,.0f}원으로 추가됨!")
+                        st.rerun(scope="fragment")  # 이 섹션만 새로고침 (좌측 추천 목록은 그대로 유지)
                 elif not chosen_code:
                     st.error("종목을 검색하거나 코드를 입력해주세요.")
                 else:
                     st.error("매수가격을 입력해주세요.")
+
+        if st.session_state.get("holdings_blocked_notice"):
+            st.warning(SAVE_BLOCKED_MSG)
 
         # 보유 종목 리스트 (고정 높이 + 스크롤)
         if not st.session_state.holdings:
@@ -1123,7 +1164,8 @@ with top_right:
                         with row_col3:
                             if st.button("🗑️", key=f"del_hold_{code}"):
                                 del st.session_state.holdings[code]
-                                save_holdings(st.session_state.holdings)
+                                if save_holdings(st.session_state.holdings) is False:
+                                    st.session_state["holdings_blocked_notice"] = True
                                 st.rerun(scope="fragment")  # 이 섹션만 새로고침 (좌측 추천 목록은 다시 안 돌음)
 
     render_holdings_section()
