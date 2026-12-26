@@ -1,0 +1,11 @@
+# 비밀값·개인 데이터는 저장소에 올리지 않습니다
+krx_auth.txt
+secrets.toml
+.streamlit/secrets.toml
+.env
+etf_holdings.json
+
+# 파이썬/로컬 산출물
+__pycache__/
+*.pyc
+98_KRX*/

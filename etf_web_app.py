@@ -18,6 +18,9 @@ import sqlite3
 from datetime import datetime, timedelta
 import json
 import os
+import hmac
+import time
+import threading
 import requests
 from google.oauth2.service_account import Credentials
 import gspread
@@ -54,6 +57,60 @@ SPREADSHEET_ID = "11CsPSsBYxb9xdHD4DUgF644unusLJ1xw4RlNSI6RII8"
 SHEET_NAME     = "note"
 SCOPES         = ["https://www.googleapis.com/auth/spreadsheets"]
 
+# ════════════════════════════════════════════════════════════════
+#  소유자 로그인 (공개 페이지에서 보유종목·시트 수정·AI 호출을 보호)
+# ════════════════════════════════════════════════════════════════
+# 로그인하지 않은 방문자(게스트)는 스크리너·차트·레짐만 볼 수 있고,
+#  - 구글 시트(보유종목)를 읽지도 쓰지도 못하며 (체험용 보유종목은 이 화면 세션에만 임시 보관)
+#  - AI 버튼(Gemini 크레딧 소모)도 쓸 수 없습니다.
+# 비밀번호는 Streamlit Secrets의 OWNER_PASSWORD (로컬은 환경변수 OWNER_PASSWORD)에서 읽습니다.
+# 설정이 없으면 소유자 로그인 자체가 꺼져 모두 게스트로 동작합니다 (fail-closed).
+LOGIN_MAX_FAILS   = 5     # 이 횟수만큼 틀리면
+LOGIN_WINDOW_SEC  = 600   # 이 시간(초) 동안 로그인 시도를 전체 잠금 (모든 세션 공통)
+AI_CALL_LIMIT_PER_SESSION = 30   # 소유자 세션당 AI 호출 상한 (실수·폭주 방지)
+
+def _owner_password():
+    try:
+        pw = st.secrets["OWNER_PASSWORD"]
+    except Exception:
+        pw = None
+    return str(pw) if pw else (os.environ.get("OWNER_PASSWORD") or None)
+
+@st.cache_resource
+def _login_state():
+    """모든 방문자 세션이 공유하는 실패 기록 (비밀번호 무차별 대입 방지용)"""
+    return {"fails": [], "lock": threading.Lock()}
+
+def is_owner() -> bool:
+    return bool(st.session_state.get("is_owner"))
+
+def try_owner_login(password_input: str):
+    """(성공 여부, 안내 문구) 반환. 틀린 횟수가 많으면 잠시 전체 잠금."""
+    expected = _owner_password()
+    if not expected:
+        return False, "소유자 로그인이 설정되어 있지 않습니다."
+    state, now = _login_state(), time.time()
+    with state["lock"]:
+        state["fails"] = [t for t in state["fails"] if now - t < LOGIN_WINDOW_SEC]
+        if len(state["fails"]) >= LOGIN_MAX_FAILS:
+            wait = int(LOGIN_WINDOW_SEC - (now - state["fails"][0])) // 60 + 1
+            return False, f"로그인 시도가 너무 많아 잠겼습니다. 약 {wait}분 뒤 다시 시도해 주세요."
+        if hmac.compare_digest(password_input.encode("utf-8"), expected.encode("utf-8")):
+            state["fails"].clear()
+            return True, ""
+        state["fails"].append(now)
+        left = LOGIN_MAX_FAILS - len(state["fails"])
+        return False, f"비밀번호가 맞지 않습니다. (남은 시도 {left}회)"
+
+def owner_logout():
+    """소유자 상태·시트에서 읽어온 데이터·AI 답변을 모두 비움"""
+    for k in list(st.session_state.keys()):
+        if k.startswith("ai_comment_") or k in ("ai_summary_text", "ai_call_count", "holdings_blocked_notice",
+                                                "holdings_sheet_unsafe", "selected_code", "selected_name"):
+            del st.session_state[k]
+    st.session_state["is_owner"] = False
+    st.session_state["holdings"] = {}
+
 @st.cache_resource
 def get_gsheet():
     """Google Sheets 클라이언트 연결 (Streamlit Secrets에서 인증 정보 읽기)"""
@@ -81,6 +138,8 @@ def load_holdings() -> dict:
     """Google Sheets에서 보유종목 불러오기. 실패 시 로컬 파일로 폴백.
     시트를 제대로 못 읽었거나 일부 행을 건너뛴 경우에는 'holdings_sheet_unsafe' 플래그를 세워서,
     불완전한 목록으로 시트를 덮어써 기존 보유종목이 사라지는 일을 save_holdings가 막게 한다."""
+    if not is_owner():
+        return {}   # 게스트는 저장된 보유종목(시트·파일)을 절대 읽지 않음
     st.session_state["holdings_sheet_unsafe"] = False
     sheet = get_gsheet()
     if sheet:
@@ -125,6 +184,8 @@ def save_holdings(holdings: dict):
     """Google Sheets에 보유종목 저장. 실패 시 로컬 파일로 폴백.
     시트는 먼저 새 내용을 위에서부터 덮어쓰고, 남는 아랫부분만 지우는 순서로 갱신한다
     (예전처럼 전체를 먼저 지우면, 쓰기 단계에서 실패했을 때 시트가 텅 비어버림)."""
+    if not is_owner():
+        return True   # 게스트의 체험용 보유종목은 세션에만 두고 시트·파일에는 쓰지 않음
     sheet = get_gsheet()
     if sheet:
         if st.session_state.get("holdings_sheet_unsafe"):
@@ -610,6 +671,12 @@ def call_gemini(prompt: str, use_search: bool = False) -> str:
     use_search=True면 Google 검색 그라운딩을 켜서, 모델이 학습 데이터에만 기대지 않고
     최신 뉴스/이슈를 실제로 검색해서 답변에 반영하게 함 (전체 시장 브리핑처럼 최신
     이슈 연계가 필요한 경우에만 켜기 — 검색 그라운딩은 호출당 비용이 추가로 붙을 수 있음)."""
+    if not is_owner():
+        return "🔒 AI 의견은 소유자 로그인 후에만 사용할 수 있어요."
+    n_calls = st.session_state.get("ai_call_count", 0)
+    if n_calls >= AI_CALL_LIMIT_PER_SESSION:
+        return "⚠️ 이 접속에서 사용할 수 있는 AI 호출 횟수를 모두 사용했어요. 새로고침 후 다시 시도해 주세요."
+    st.session_state["ai_call_count"] = n_calls + 1
     try:
         api_key = st.secrets["GEMINI_API_KEY"]
     except Exception:
@@ -813,6 +880,32 @@ _strategy_caption += f"{_universe_note} 중 정배열(5>20>120) + 급경사 상�
 st.caption(_strategy_caption)
 if _error:
     st.caption(f"⚠️ KRX API 사용 불가 — {_error}")
+
+# ── 소유자 로그인 / 로그아웃 ────────────────────────────────────────
+# 게스트: 스크리너·차트만. 소유자: 저장된 보유종목(구글 시트)·AI 사용.
+if is_owner():
+    _oc1, _oc2 = st.columns([6, 1.4])
+    with _oc1:
+        st.caption("🔓 소유자 모드 — 저장된 보유종목과 AI 기능을 사용 중입니다.")
+    with _oc2:
+        if st.button("로그아웃", key="owner_logout_btn", use_container_width=True):
+            owner_logout()
+            st.rerun()
+elif _owner_password():
+    with st.expander("🔒 소유자 로그인 (보유종목·AI 기능)"):
+        with st.form("owner_login_form", clear_on_submit=True):
+            _pw = st.text_input("비밀번호", type="password", label_visibility="collapsed",
+                                placeholder="소유자 비밀번호")
+            if st.form_submit_button("로그인", use_container_width=True):
+                _ok, _msg = try_owner_login(_pw)
+                if _ok:
+                    st.session_state["is_owner"] = True
+                    st.session_state["holdings"] = load_holdings()
+                    st.rerun()
+                else:
+                    st.error(_msg)
+else:
+    st.caption("🔒 읽기 전용 화면입니다. (소유자 로그인이 설정되지 않음)")
 
 # ── 지표 카드(metric) 글자 크기 조정: 좁은 화면에서 잘리지 않도록 ──
 st.markdown("""
@@ -1048,7 +1141,8 @@ with top_left:
                             st.session_state.selected_code = code
                             st.session_state.selected_name = name
 
-        if st.button("🤖 AI 시장 브리핑 보기", key="ai_summary_btn", use_container_width=True):
+        if st.button("🤖 AI 시장 브리핑 보기", key="ai_summary_btn", use_container_width=True,
+                     disabled=not is_owner(), help=None if is_owner() else "소유자 로그인 후 사용할 수 있습니다"):
             with st.spinner("AI가 오늘의 추천 종목을 분석하고 있어요..."):
                 summary_text = call_gemini(build_summary_prompt(sorted_golden), use_search=True)
             st.session_state.ai_summary_text = summary_text
@@ -1110,6 +1204,9 @@ with top_right:
                 else:
                     st.error("매수가격을 입력해주세요.")
 
+        if not is_owner():
+            st.caption("🔒 체험 모드: 여기에 입력한 보유종목은 이 화면에서만 임시로 유지되며 저장되지 않습니다. "
+                       "저장된 내 보유종목은 소유자 로그인 후에 표시됩니다.")
         if st.session_state.get("holdings_blocked_notice"):
             st.warning(SAVE_BLOCKED_MSG)
 
@@ -1237,7 +1334,8 @@ else:
         plt.close(fig)
 
         st.divider()
-        if st.button("🤖 AI 애널리스트 의견 보기", key=f"ai_single_{code}", use_container_width=True):
+        if st.button("🤖 AI 애널리스트 의견 보기", key=f"ai_single_{code}", use_container_width=True,
+                     disabled=not is_owner(), help=None if is_owner() else "소유자 로그인 후 사용할 수 있습니다"):
             with st.spinner(f"AI가 {name} 종목을 분석하고 있어요..."):
                 prompt = build_single_stock_prompt(name, code, data, buy_price=buy_price, exit_status=exit_status)
                 comment_text = call_gemini(prompt)
