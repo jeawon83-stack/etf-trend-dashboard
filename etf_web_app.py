@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 import matplotlib.font_manager as fm
 import sqlite3
 from datetime import datetime, timedelta
+from functools import partial
 import json
 import os
 import hmac
@@ -844,6 +845,83 @@ SORT_OPTIONS = {
     "종목명 (가나다순)": (lambda item: item[1]["name"], False),
 }
 
+# ── 최근 신호 이력 ────────────────────────────────────────────────
+# 추천 목록은 "최신 기준일"에 조건을 만족하고 필터를 통과한 종목만 보여주므로,
+# 접속하지 않은 날이나 필터에 가려진 신호는 화면에 남지 않습니다.
+# 그래서 최근 며칠의 신호를 날짜별로 따로 보여줍니다 (추천 규칙은 바꾸지 않음).
+HISTORY_DAYS = 10
+DEFAULT_RECENT_GC_DAYS = 5  # '최근 골드크로스만' 필터의 기본값
+
+def get_bull_days() -> pd.Series:
+    """날짜별 시장 레짐(벤치마크 종가 > 200일선). 판단할 수 없는 날은 들어 있지 않음."""
+    universe = get_etf_universe()
+    for name_candidate in REGIME_BENCHMARK_CANDIDATES:
+        code = next((c for c, n in universe.items() if n == name_candidate), None)
+        if code is None:
+            continue
+        df = fetch_data(code)
+        if len(df) < REGIME_MA_WINDOW:
+            continue
+        ma = df["종가"].rolling(REGIME_MA_WINDOW).mean()
+        return (df["종가"] > ma)[ma.notna()]
+    return pd.Series(dtype=bool)
+
+def build_signal_history(scan_results: dict, bull_days: pd.Series, days: int = HISTORY_DAYS) -> list:
+    """최근 days거래일에 나온 '정배열 + 20일 신고가 돌파' 신호 (최신일 먼저, 같은 날은 경사 순).
+
+    각 항목의 "hidden"은 기본 설정(시장 레짐 필터, 최근 골드크로스 5영업일, TOP 10)에서
+    그날 추천 목록에 보이지 않았던 이유이며, 보였으면 빈 문자열입니다.
+    """
+    dates = sorted({d for info in scan_results.values() for d in info["data"]["_close"].index[-days:]})[-days:]
+    signals = {day: [] for day in dates}
+    for code, info in scan_results.items():
+        data = info["data"]
+        close, ma5, ma20, ma120 = data["_close"], data["_ma5"], data["_ma20"], data["_ma120"]
+        aligned = (ma5 > ma20) & (ma20 > ma120)
+        if not aligned.iloc[-days:].any():
+            continue
+        signal = aligned & (close > fetch_data(code)["고가"].rolling(20).max().shift(1))
+        cross = (ma5 > ma20) & (ma5.shift(1) <= ma20.shift(1))
+        position = pd.Series(range(len(close)), index=close.index)
+        since_cross = position - position.where(cross).ffill()
+        slope = (ma20 - ma20.shift(5)) / ma20.shift(5) * 100
+        for day in dates:
+            if not signal.get(day, False):
+                continue
+            signals[day].append({
+                "date": day, "code": code, "name": info["name"],
+                "price": close[day], "current": data["현재가"],
+                "state": "정배열 유지" if data["매수신호"] else "매도신호" if data["매도신호"] else "정배열 깨짐",
+                "gc_ago": None if pd.isna(since_cross[day]) else int(since_cross[day]),
+                "slope": slope[day],
+            })
+
+    history = []
+    for day in reversed(dates):
+        bull = bull_days.get(day)
+        rank = 0  # 골드크로스 필터를 통과한 종목 안에서의 순위
+        for item in sorted(signals[day], key=lambda s: s["slope"], reverse=True):
+            reasons = []
+            if bull is not None and not bull:
+                reasons.append("약세장")
+            if item["gc_ago"] is None:
+                reasons.append("크로스 기록 없음")
+            elif item["gc_ago"] > DEFAULT_RECENT_GC_DAYS:
+                reasons.append(f"크로스 {item['gc_ago']}일 지남")
+            else:
+                rank += 1
+                if rank > 10:
+                    reasons.append("10위 밖")
+            history.append({**item, "hidden": " · ".join(reasons)})
+    return history
+
+def select_history_row(codes: list, names: list):
+    """이력 표에서 행을 고르면 아래 상세 차트에 그 종목을 띄움."""
+    rows = st.session_state["signal_history_table"]["selection"]["rows"]
+    if rows:
+        st.session_state.selected_code = codes[rows[0]]
+        st.session_state.selected_name = names[rows[0]]
+
 # ════════════════════════════════════════════════════════════════
 #  UI 시작
 # ════════════════════════════════════════════════════════════════
@@ -1021,7 +1099,7 @@ with st.container(key="controls_area"):
         )
     with col_gc2:
         recent_days = st.slider(
-            "영업일 이내", min_value=1, max_value=20, value=5, key="recent_days_slider",
+            "영업일 이내", min_value=1, max_value=20, value=DEFAULT_RECENT_GC_DAYS, key="recent_days_slider",
             disabled=not filter_recent_gc, label_visibility="collapsed" if filter_recent_gc else "visible"
         )
 
@@ -1266,6 +1344,40 @@ with top_right:
                                 st.rerun(scope="fragment")  # 이 섹션만 새로고침 (좌측 추천 목록은 다시 안 돌음)
 
     render_holdings_section()
+
+# ── 최근 신호 이력 (목록에 안 뜬 신호까지) ──────────────────────
+history = build_signal_history(scan_results, get_bull_days())
+hidden_count = sum(1 for item in history if item["hidden"])
+with st.expander(f"🕘 최근 {HISTORY_DAYS}영업일 신호 이력 — {len(history)}건 (기본 설정에서 안 보인 것 {hidden_count}건)"):
+    st.caption(
+        "신호 = 정배열 + 20일 신고가 돌파 (위 '돌파만' 토글과 무관). "
+        "'기본 설정에서'는 시장 레짐 필터와 '최근 골드크로스 5영업일'을 켠 화면 기준입니다. "
+        "지난 신호는 매수 추천이 아니며, 행을 선택하면 아래에 차트가 표시됩니다."
+    )
+    if not history:
+        st.info(f"최근 {HISTORY_DAYS}영업일 동안 신호가 없었습니다.")
+    else:
+        st.dataframe(
+            pd.DataFrame([{
+                "신호일": item["date"].strftime("%m/%d"),
+                "종목명": item["name"],
+                "신호일 종가": item["price"],
+                "현재가": item["current"],
+                "지금 상태": item["state"],
+                "크로스 후(일)": item["gc_ago"],
+                "기본 설정에서": item["hidden"] or "✅ 목록에 표시",
+            } for item in history]),
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "신호일 종가": st.column_config.NumberColumn(format="localized"),
+                "현재가": st.column_config.NumberColumn(format="localized"),
+            },
+            key="signal_history_table",
+            selection_mode="single-row",
+            on_select=partial(select_history_row,
+                              [item["code"] for item in history], [item["name"] for item in history]),
+        )
 
 st.divider()
 
